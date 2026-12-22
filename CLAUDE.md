@@ -1,47 +1,20 @@
 @AGENTS.md
 
+<!--
+Maintainers (block comments are stripped before Claude sees this file, so they cost no
+tokens):
+- Only rules specific to Claude Code belong here. What Codex needs too goes in AGENTS.md.
+- Keep the import on line 1, outside a code fence. Recent Claude Code versions read
+  AGENTS.md on their own only when there is no CLAUDE.md, so removing the import hides
+  AGENTS.md. `/context all` must list both files under "Memory files".
+-->
+
 # Claude Code
 
-The line above imports [AGENTS.md](AGENTS.md), the shared instruction file every
-coding agent in this repository follows — project layout, the navigation table,
-architecture invariants, the rules and verification. Claude Code does not read
-`AGENTS.md` on its own; that import is what puts it in context.
-
-**Do not copy shared content into this file.** Anything both Codex and Claude
-need goes in `AGENTS.md`; this file holds only what is specific to Claude Code.
-Two files describing the same repository is how they start contradicting each
-other.
-
-## Before handing work back
-
-- `/code-review` on the diff before the branch is proposed for a PR into `dev`.
-- `/security-review` when the change touches `.env` or `config/*.toml` handling,
-  MT5 credentials, Telegram tokens, or anything published to NATS.
-- Push to the working branch and report the commands you ran, including the
-  test baseline comparison AGENTS.md asks for.
-
-## Where to slow down
-
-Use plan mode, and confirm the approach, before editing:
-
-- `ingester/schemas/` — the wire contract `qte-ingest` decodes; a change here
-  is a change for a consumer this repository cannot see.
-- `ingester/gateways/forex/mt5/{ingestion,dto}.py` — bar-close detection and the
-  server-time → UTC conversion; a mistake here silently drops, duplicates or
-  time-shifts the bars strategies trade on.
-- `ingester/gateways/crypto/binance/{ingestion,dto}.py` — the same risk on the crypto
-  side: the `k.x` close flag, the per-stream de-duplication and the
-  millisecond → UTC conversion.
-- `ingester/core/ingestion.py` — every gateway inherits it, and it owns the
-  thread → event-loop hand-off.
-
-## Session hygiene
-
-- Durable project facts belong in `AGENTS.md`, not in auto memory: Codex has to
-  see them too.
-- If `/context` does not list both `CLAUDE.md` and `AGENTS.md` under **Memory
-  files**, the import broke — check that the first line of this file is
-  `@AGENTS.md` outside any code fence.
-- The `.claude/hooks/session-start.sh` hook runs `uv sync --group dev` in
-  remote sessions only; locally, run `make install-dev` yourself before
-  expecting `ruff`/`pytest` to exist.
+- Use plan mode before editing one of the high-risk paths.
+- Run `/code-review` on the diff before proposing a pull request into `dev`. Add
+  `/security-review` when the change touches `.env` or `config/*.toml` handling, MT5
+  credentials, Telegram tokens or anything published to NATS.
+- Record durable project facts in `AGENTS.md`, not in auto memory: Codex needs them too.
+- The session-start hook installs dependencies in remote sessions only. Locally, run
+  `make install-dev` when `ruff` or `pytest` is missing.
