@@ -467,6 +467,26 @@ and never reconfigured), or a recovered bar is stored twice and the subscriber
 de-duplicates on `event_id`. Retention is `NATS_STREAM_MAX_AGE_SECONDS`, 7 days
 by default.
 
+### Logging in by name
+
+With `NATS_USER` blank the ingester presents `NATS_TOKEN` as a shared token.
+When QTE runs its NATS with one login per role (`QTE_NATS__USER=qte` there), set:
+
+```bash
+NATS_USER=ingester
+NATS_TOKEN=<QTE's QTE_NATS__INGESTER_TOKEN>
+NATS_SUBJECT_PREFIX=INGESTER   # the prefix that login's rights are written for
+```
+
+That login may publish bars and the announcement, answer history requests and
+read the state of its stream, nothing else. It may **not** create the stream:
+QTE does, with this repository's defaults, so `NATS_STREAM_MAX_AGE_SECONDS` and
+`NATS_DUPLICATE_WINDOW_SECONDS` have no effect there. On a server that has never
+held the stream, the ingester reports itself degraded and retries until QTE has
+created it. A subject the rights do not cover shows up in the log as
+`Permissions Violation`. The switching steps and the way back are in QTE's
+`docs/mt5-ingester.md`.
+
 ---
 
 ## 🔔 Telegram notifications
@@ -589,6 +609,7 @@ The FastAPI server, logging, NATS, Telegram, which markets to run, and venue
 | `SCHEMA_VERSION` | `1.0.0` | Stamped as `schema_version`; keep it in step with what `qte-ingest` accepts |
 | `LOG_LEVEL`, `LOG_DIR` | `INFO`, `logs` | Console + daily file logging |
 | `NATS_HOST`, `NATS_PORT`, `NATS_TOKEN` | `localhost`, `4222`, blank | Connection; blank token = no auth |
+| `NATS_USER` | blank | Login name; `NATS_TOKEN` is then its password — see [Logging in by name](#logging-in-by-name) |
 | `NATS_SUBJECT_PREFIX` | `INGEST` | First subject token, and the JetStream stream name |
 | `NATS_CONNECT_TIMEOUT`, `NATS_RECONNECT_TIME_WAIT` | `5.0`, `2.0` | Seconds to dial, seconds between reconnects |
 | `NATS_GIVE_UP_AFTER_ATTEMPTS`, `NATS_GIVE_UP_WINDOW_SECONDS` | `300`, `1800` | Failed attempts in that window after which the service stops itself and waits for an operator — `0` = never, see [Staying up](#staying-up) |

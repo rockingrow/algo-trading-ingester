@@ -51,12 +51,15 @@ _STREAM_NAME_UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
 
 def _config(prefix: str) -> SettingsConfigDict:
   """Shared sub-model config: read the same .env, ignore unrelated vars, and
-  scope this group's fields to *prefix* so env var names stay flat."""
+  scope this group's fields to *prefix* so env var names stay flat. A refused
+  setting is reported without its input: a check on the whole group would print
+  every value in it, passwords included."""
   return SettingsConfigDict(
     env_file=".env",
     env_file_encoding="utf-8",
     extra="ignore",
     env_prefix=prefix,
+    hide_input_in_errors=True,
   )
 
 
@@ -165,7 +168,12 @@ class NatsSettings(BaseSettings):
 
   HOST: str = "localhost"
   PORT: int = 4222
-  TOKEN: str = ""  # token auth; blank = no auth
+  #: Blank = ``TOKEN`` is the one every client of the server shares. Set (to
+  #: ``ingester``, when QTE's NATS runs one login per role) = ``TOKEN`` is that
+  #: login's password. The name is part of the subject replies come back on,
+  #: hence the characters.
+  USER: str = Field(default="", pattern=r"^[A-Za-z0-9_-]*$")
+  TOKEN: str = ""  # shared token or password; both blank = no auth
   #: First token of every subject: ``<PREFIX>.bar.closed.<gateway>.<symbol>.<tf>``.
   SUBJECT_PREFIX: str = "INGEST"
   CONNECT_TIMEOUT: float = 5.0
@@ -215,6 +223,12 @@ class NatsSettings(BaseSettings):
   HISTORY_TIMEOUT: float = Field(default=20.0, gt=0)
 
   @model_validator(mode="after")
+  def _complete_login(self) -> NatsSettings:
+    if self.USER and not self.TOKEN:
+      raise ValueError("NATS_USER is set but NATS_TOKEN, its password, is blank")
+    return self
+
+  @model_validator(mode="after")
   def _keep_requests_out_of_the_stream(self) -> NatsSettings:
     publish_prefix = self.SUBJECT_PREFIX
     if self.rpc_prefix == publish_prefix or self.rpc_prefix.startswith(
@@ -231,6 +245,23 @@ class NatsSettings(BaseSettings):
   @property
   def url(self) -> str:
     return f"nats://{self.HOST}:{self.PORT}"
+
+  @property
+  def auth_options(self) -> dict[str, str]:
+    """The credentials as ``nats.connect`` keywords.
+
+    Never as ``nats://user:password@host``: the URL is logged and sent to
+    Telegram. A named login also gets its replies on an inbox of its own,
+    because one that may listen on the shared ``_INBOX.>`` reads what every
+    other client pulls and is answered, so the server allows it only this one.
+    """
+    if self.USER:
+      return {
+        "user": self.USER,
+        "password": self.TOKEN,
+        "inbox_prefix": f"_INBOX_{self.USER}",
+      }
+    return {"token": self.TOKEN} if self.TOKEN else {}
 
   @property
   def rpc_prefix(self) -> str:

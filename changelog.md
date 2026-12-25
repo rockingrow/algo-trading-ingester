@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- **The ingester can log in to NATS by name** (`NATS_USER`, blank by default).
+  QTE's NATS can run one login per role, and the one for this service,
+  `ingester`, cannot command the engine, read what other clients exchange or
+  touch a stream. `NATS_TOKEN` is then its password, replies come back on
+  `_INBOX_<user>` and QTE creates the stream. Blank keeps the shared token, so
+  deploy this version first and set the variable when QTE switches: see
+  "Logging in by name" in the README.
+
+### Security
+
+- **A refused setting no longer prints the NATS token.** A wrong
+  `NATS_RPC_SUBJECT_PREFIX` showed every NATS setting, `NATS_TOKEN` included, in
+  the start-up error. Errors now name the setting without its value.
+
 ### Fixed — idempotency: a producer that never retried, and marks moved too early
 
 - **A publish that fails is retried** (`NATS_PUBLISH_RETRIES`, default 2,

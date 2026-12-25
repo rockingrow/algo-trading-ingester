@@ -69,6 +69,33 @@ def test_nats_url(monkeypatch):
   assert NatsSettings(_env_file=None).url == "nats://nats.internal:4333"
 
 
+def test_a_blank_user_keeps_the_shared_token():
+  assert NatsSettings(_env_file=None, USER="", TOKEN="s").auth_options == {"token": "s"}
+  assert NatsSettings(_env_file=None, USER="", TOKEN="").auth_options == {}
+
+
+def test_a_named_login_has_its_own_inbox_and_stays_out_of_the_url():
+  config = NatsSettings(_env_file=None, USER="ingester", TOKEN="secret")
+  assert config.auth_options == {
+    "user": "ingester",
+    "password": "secret",
+    "inbox_prefix": "_INBOX_ingester",
+  }
+  assert config.url == "nats://localhost:4222"
+
+
+def test_a_named_login_without_its_password_is_refused():
+  with pytest.raises(ValidationError, match="NATS_TOKEN"):
+    NatsSettings(_env_file=None, USER="ingester", TOKEN="")
+
+
+@pytest.mark.parametrize("name", ["a.b", "a b", "*", ">", "a\n"])
+def test_a_login_name_no_subject_can_hold_is_refused_without_the_token(name):
+  with pytest.raises(ValidationError) as raised:
+    NatsSettings(_env_file=None, USER=name, TOKEN="do-not-print")
+  assert "do-not-print" not in str(raised.value)
+
+
 def test_stream_name_is_derived_from_the_subject_prefix(monkeypatch):
   monkeypatch.setenv("NATS_SUBJECT_PREFIX", "INGEST")
   assert NatsSettings(_env_file=None).stream_name == "INGEST"
@@ -164,6 +191,17 @@ def test_an_rpc_prefix_inside_the_published_tree_is_refused(rpc_prefix):
     NatsSettings(
       _env_file=None, SUBJECT_PREFIX="INGESTER", RPC_SUBJECT_PREFIX=rpc_prefix
     )
+
+
+def test_a_refused_setting_does_not_print_the_token():
+  with pytest.raises(ValidationError) as raised:
+    NatsSettings(
+      _env_file=None,
+      TOKEN="do-not-print",
+      SUBJECT_PREFIX="INGESTER",
+      RPC_SUBJECT_PREFIX="INGESTER.rpc",
+    )
+  assert "do-not-print" not in str(raised.value)
 
 
 def test_give_up_defaults_and_bounds(monkeypatch):
