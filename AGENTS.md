@@ -41,6 +41,8 @@ two readings of the request would lead to different work.
 - Make the smallest change that does what was asked and fits the architecture.
   Report other problems you notice instead of fixing them.
 - Do not add or upgrade a production dependency unless the task needs it; say why.
+- After changing the version or dependencies in `pyproject.toml`, run `make lock` and
+  commit `uv.lock` in the same commit.
 - **A payload change is a contract change.** A field in `ingester/schemas/` is a promise to
   `qte-ingest`: update `examples/nats/`, the README "NATS contract" section and
   `changelog.md` in the same change, and bump `SCHEMA_VERSION` on anything breaking.
@@ -83,7 +85,7 @@ make install-dev                               # uv sync with ruff and pytest
 make forex                                     # copy the market template (or: make crypto)
 uv run pytest tests/test_mt5_ingestion.py -q   # one file while iterating
 make format                                    # ruff format
-uv run ruff format --check . && uv run ruff check . && uv run pytest -q  # before handing back
+make lock-check && uv run ruff format --check . && uv run ruff check . && uv run pytest -q  # before handing back
 make start                                     # foreground run, reads .env
 make status                                    # is it running, what is each gateway doing
 make stop                                      # force-kills every process on APP_PORT
