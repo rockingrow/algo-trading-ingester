@@ -1,4 +1,4 @@
-.PHONY: help install install-dev update lock fix format lint check test start status stop forex crypto
+.PHONY: help install install-dev update lock lock-check fix format lint check test start status stop forex crypto
 
 help:
 	@echo "Available commands:"
@@ -6,6 +6,8 @@ help:
 	@echo "  make install-dev   - Install all dependencies including dev"
 	@echo "  make update        - Upgrade dependencies and regenerate uv.lock"
 	@echo "  make lock          - Regenerate uv.lock"
+	@echo "  make lock-check    - Fail if uv.lock is stale against pyproject.toml"
+	@echo "  make check         - lock-check, then lint"
 	@echo "  make fix           - ruff format + ruff check --fix"
 	@echo "  make format        - ruff format"
 	@echo "  make lint          - ruff check"
@@ -29,6 +31,11 @@ update:
 lock:
 	uv lock
 
+# Writes nothing. Any earlier "uv run" relocks and hides the problem, so this
+# stays the first prerequisite of "check".
+lock-check:
+	uv lock --check
+
 fix:
 	uv run ruff format .
 	uv run ruff check --fix .
@@ -39,7 +46,7 @@ format:
 lint:
 	uv run ruff check .
 
-check: lint
+check: lock-check lint
 
 test:
 	uv run pytest

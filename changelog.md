@@ -18,6 +18,12 @@
   `NATS_RPC_SUBJECT_PREFIX` showed every NATS setting, `NATS_TOKEN` included, in
   the start-up error. Errors now name the setting without its value.
 
+### Added — a check for a stale `uv.lock`
+
+- **`make lock-check`** runs `uv lock --check` and is the first step of
+  `make check`. A version or dependency change committed without relocking
+  otherwise goes unnoticed until the next `uv run` rewrites the lockfile.
+
 ### Fixed — idempotency: a producer that never retried, and marks moved too early
 
 - **A publish that fails is retried** (`NATS_PUBLISH_RETRIES`, default 2,
