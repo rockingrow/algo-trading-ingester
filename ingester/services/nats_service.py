@@ -198,9 +198,8 @@ class NatsConnection:
       "disconnected_cb": self._on_disconnected,
       "reconnected_cb": self._on_reconnected,
       "error_cb": self._on_error,
+      **self._config.auth_options,
     }
-    if self._config.TOKEN:
-      options["token"] = self._config.TOKEN
 
     # nats-py applies max_reconnect_attempts to the first connect too, so -1
     # would hang forever against a dead server. Bound it: fail fast at boot.
