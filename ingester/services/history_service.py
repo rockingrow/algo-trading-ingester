@@ -39,10 +39,10 @@ only after the subscriptions are, so a request it provokes always finds a
 responder.
 
 A subscription survives a reconnect — nats-py re-establishes it — so the only
-thing done on one is to announce again. The exception is a NATS that was down
-at start-up, when there is nothing to re-establish: the first connect that
-works subscribes then, so a late NATS does not leave the ingester publishing
-bars and answering no request until a restart.
+thing done on one is to announce again. It does not survive its client: when
+the connection was replaced by a new one, or NATS was down at start-up, the
+responder subscribes again. Otherwise the ingester would publish bars, announce
+itself online and answer no request until a restart.
 """
 
 from __future__ import annotations
@@ -82,6 +82,8 @@ class HistoryResponder:
     self._connection = connection
     self._config = config
     self._subscriptions: list[Any] = []
+    #: The client the subscriptions live on; they are dead on any other.
+    self._subscribed_client: Any = None
     self._ingestions: list[Ingestion] = []
     connection.on_reconnect(self._on_connected)
 
@@ -103,16 +105,19 @@ class HistoryResponder:
     failed on an unconnected NATS can be replayed from the reconnect hook with
     the same set.
     """
+    await self._subscribe(ingestions, reason="started")
+
+  async def _subscribe(self, ingestions: list[Ingestion], *, reason: str) -> None:
     self._ingestions = list(ingestions)
     # Nothing would point at the subscriptions a previous start left, and they
     # would go on answering: NATS delivers to both, and the queue group decides
     # which, so a request would be served by a responder this object no longer
-    # knows it has. Unreachable through ``_on_connected``, which only starts
-    # when there are none — kept because the next caller of a public method
-    # should not have to know that.
+    # knows it has. Those of a client that was replaced are dead already, and
+    # dropping them is then a no-op.
     await self._unsubscribe(self._subscriptions)
     self._subscriptions = []
     subscriptions: list[Any] = []
+    client = self._connection.nc
     try:
       for ingestion in ingestions:
         subject = self.subject_for(ingestion)
@@ -121,9 +126,7 @@ class HistoryResponder:
         async def handle(message: Msg, ingestion: Ingestion = ingestion) -> None:
           await self._on_request(ingestion, message)
 
-        subscription = await self._connection.nc.subscribe(
-          subject, queue=queue, cb=handle
-        )
+        subscription = await client.subscribe(subject, queue=queue, cb=handle)
         subscriptions.append(subscription)
         log.info("History requests served on %s (queue=%s)", subject, queue)
     except Exception:
@@ -134,11 +137,11 @@ class HistoryResponder:
       # caller can only tell by timing out.
       await self._unsubscribe(subscriptions)
       raise
-    self._subscriptions = subscriptions
+    self._subscriptions, self._subscribed_client = subscriptions, client
     # The server has to know about the subscriptions before anyone is told to
     # use them, or the first request an announcement provokes finds nobody.
-    await self._connection.nc.flush()
-    await self.announce("started")
+    await client.flush()
+    await self.announce(reason)
 
   async def announce(self, reason: str = "started") -> None:
     """Tell subscribers each gateway is connected and answering requests."""
@@ -163,22 +166,23 @@ class HistoryResponder:
       )
 
   async def _on_connected(self) -> None:
-    """Re-announce after a reconnect — or subscribe, if that never happened.
+    """Announce after a reconnect, subscribing first where nothing is subscribed.
 
-    nats-py re-establishes a subscription itself, so a reconnect only has to
-    announce. A connection that was **down at start-up** is the other case:
-    :meth:`start` raised on it and there is nothing subscribed, so the first
-    connect that works has to do what start-up could not. Without this, the
-    ingester would publish bars on a late connection and still answer no
-    history request until it was restarted.
+    nats-py re-establishes the subscriptions of a client it reconnects, so
+    announcing is enough then. Two cases have none: a connection that was
+    **down at start-up**, where :meth:`start` raised, and one whose client was
+    **replaced**, which left the old subscriptions behind.
     """
-    if self._subscriptions:
-      await self.announce("reconnected")
-      return
     if not self._ingestions:
       return
-    log.info("NATS is up: subscribing to history requests after a failed start")
-    await self.start(self._ingestions)
+    if not self._subscriptions:
+      log.info("NATS is up: subscribing to history requests after a failed start")
+      await self._subscribe(self._ingestions, reason="started")
+    elif self._subscribed_client is not self._connection.nc:
+      log.info("NATS client replaced: subscribing to history requests again")
+      await self._subscribe(self._ingestions, reason="reconnected")
+    else:
+      await self.announce("reconnected")
 
   async def stop(self) -> None:
     self._ingestions = []

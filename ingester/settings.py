@@ -178,15 +178,20 @@ class NatsSettings(BaseSettings):
   SUBJECT_PREFIX: str = "INGEST"
   CONNECT_TIMEOUT: float = 5.0
   RECONNECT_TIME_WAIT: float = 2.0
-  #: Failed connection attempts inside ``GIVE_UP_WINDOW_SECONDS`` after which
-  #: the ingester stops itself instead of retrying forever. An ingester that
-  #: cannot reach NATS publishes nothing, so retrying for hours only hides the
-  #: outage; it shuts down, says why on Telegram and waits for an operator.
-  #: One attempt is counted per ``RECONNECT_TIME_WAIT`` while the link is down,
-  #: which is nats-py's own retry cadence — at the defaults, 300 attempts is
-  #: ten minutes of being unreachable inside any half-hour. 0 disables it and
-  #: the process retries for as long as it runs.
-  GIVE_UP_AFTER_ATTEMPTS: int = Field(default=300, ge=0)
+  #: Longest wait between two dials of a *new* client, needed when NATS closed
+  #: the old one for good or never answered the first connect. The wait starts
+  #: at ``RECONNECT_TIME_WAIT`` and doubles up to this. A connection also has
+  #: to hold this long before an outage counts as over.
+  RECONNECT_MAX_WAIT: float = Field(default=30.0, gt=0)
+  #: Seconds without a stable connection after which operators are told, once.
+  #: One more message follows when it is back; a shorter drop is only logged.
+  OUTAGE_ALERT_SECONDS: float = Field(default=300.0, gt=0)
+  #: 0, the default: retry for as long as the process runs. Above 0: stop the
+  #: ingester after this many failed attempts inside ``GIVE_UP_WINDOW_SECONDS``
+  #: and leave it down until an operator starts it — for a host where a dead
+  #: process is noticed sooner than a Telegram message. One attempt is counted
+  #: per ``RECONNECT_TIME_WAIT`` while the link is down.
+  GIVE_UP_AFTER_ATTEMPTS: int = Field(default=0, ge=0)
   #: Length of the rolling window those attempts are counted in. Attempts are
   #: never reset by a successful reconnect, so a link that keeps flapping
   #: inside the window gives up too.
@@ -200,8 +205,8 @@ class NatsSettings(BaseSettings):
   #: de-duplication key and JetStream's ``Nats-Msg-Id``, so the same bar
   #: arriving twice is dropped on the other side — while a bar dropped here is
   #: gone until a subscriber notices the gap and asks for history. Bounded,
-  #: because the queue behind the dispatcher is not: a NATS that stays down
-  #: has ``GIVE_UP_AFTER_ATTEMPTS`` to end the process instead.
+  #: because the queue behind the dispatcher is not: a NATS that stays down is
+  #: the connection's to bring back, and the subscriber asks for the gap.
   PUBLISH_RETRIES: int = Field(default=2, ge=0)
   #: Seconds between those attempts.
   PUBLISH_RETRY_DELAY: float = Field(default=1.0, ge=0)

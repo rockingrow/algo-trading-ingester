@@ -207,17 +207,26 @@ def test_a_refused_setting_does_not_print_the_token():
 def test_give_up_defaults_and_bounds(monkeypatch):
   config = NatsSettings(_env_file=None)
   assert (config.GIVE_UP_AFTER_ATTEMPTS, config.GIVE_UP_WINDOW_SECONDS) == (
-    300,
+    0,  # opt-in: a long outage must not end the process by default
     1800.0,
   )
 
-  monkeypatch.setenv("NATS_GIVE_UP_AFTER_ATTEMPTS", "0")  # never give up
-  assert NatsSettings().GIVE_UP_AFTER_ATTEMPTS == 0
+  monkeypatch.setenv("NATS_GIVE_UP_AFTER_ATTEMPTS", "300")
+  assert NatsSettings().GIVE_UP_AFTER_ATTEMPTS == 300
 
   with pytest.raises(ValidationError):
     NatsSettings(_env_file=None, GIVE_UP_AFTER_ATTEMPTS=-1)
   with pytest.raises(ValidationError):
     NatsSettings(_env_file=None, GIVE_UP_WINDOW_SECONDS=0)
+
+
+def test_recovery_defaults_and_bounds():
+  config = NatsSettings(_env_file=None)
+  assert (config.RECONNECT_MAX_WAIT, config.OUTAGE_ALERT_SECONDS) == (30.0, 300.0)
+
+  for name in ("RECONNECT_MAX_WAIT", "OUTAGE_ALERT_SECONDS"):
+    with pytest.raises(ValidationError):
+      NatsSettings(_env_file=None, **{name: 0})
 
 
 def test_env_fills_what_the_table_leaves_out(tmp_path, monkeypatch):

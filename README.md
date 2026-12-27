@@ -500,9 +500,11 @@ With `TELEGRAM_ENABLED=true`, the bot posts to every chat in `TELEGRAM_CHAT_IDS`
   reason), `failed` (it would not start), `stopped` — the **running** message
   names each stream as `<market>/<GATEWAY>`, so it is clear which file it came
   from
-- NATS **disconnected** / **reconnected**, and **NATS Unreachable — Ingester
-  Stopping** when it has given up and is shutting itself down (see
-  [Staying up](#staying-up))
+- **NATS Unavailable**, once, when there has been no stable connection for
+  `NATS_OUTAGE_ALERT_SECONDS`, and **NATS Reconnected** when it is back; a
+  shorter drop is only logged (see [Staying up](#staying-up))
+- **NATS Unreachable — Ingester Stopping**, only with
+  `NATS_GIVE_UP_AFTER_ATTEMPTS` set
 
 Messages go through a bounded queue, so a slow Telegram never delays a bar.
 
@@ -525,18 +527,30 @@ and a supervisor restart would only drop more bars. One malformed record on one
 symbol — or one unreadable websocket frame — is logged and skipped without
 starving the rest.
 
-**One exception: NATS staying unreachable.** An ingester that cannot reach NATS
-publishes nothing, so retrying quietly for hours only hides the outage. Once
-`NATS_GIVE_UP_AFTER_ATTEMPTS` connection attempts have failed inside
-`NATS_GIVE_UP_WINDOW_SECONDS` — by default 300 attempts, one per
-`NATS_RECONNECT_TIME_WAIT`, so about ten minutes of being unreachable within any
-half hour — it posts **NATS Unreachable — Ingester Stopping** and shuts itself
-down the ordered way, so that message is actually delivered. It does **not**
-restart itself: an operator starts it again once NATS is back. A reconnect does
-not clear the count, so a link that keeps flapping inside the window gives up
-too; `NATS_GIVE_UP_AFTER_ATTEMPTS=0` turns the whole thing off. Under a
-supervisor that restarts the process, set the supervisor to leave it down —
-otherwise it will be restarted into the same dead NATS.
+**NATS going away is recovered from, however long it takes.** nats-py redials a
+dropped socket every `NATS_RECONNECT_TIME_WAIT`. An error such as a revoked login
+or too many connections makes it close its client for good; the ingester then
+dials a new one, waiting twice as long after each attempt up to
+`NATS_RECONNECT_MAX_WAIT`, which also covers a NATS that was down at start-up.
+Either way the JetStream stream is checked again, history requests are served
+again and each gateway announces itself, so a subscriber can ask for the bars it
+missed.
+
+Operators get one **NATS Unavailable** message once the outage has lasted
+`NATS_OUTAGE_ALERT_SECONDS` (five minutes), with the last error, and one **NATS
+Reconnected** message when it is over. An outage is over once the connection has
+held for `NATS_RECONNECT_MAX_WAIT`, so a link that keeps flapping is one outage,
+not a stream of messages. `/health` answers `ok` throughout: watch its
+`nats_connected`.
+
+**Stopping instead is opt-in.** With `NATS_GIVE_UP_AFTER_ATTEMPTS` above `0`, that
+many failed attempts inside `NATS_GIVE_UP_WINDOW_SECONDS`, one counted per
+`NATS_RECONNECT_TIME_WAIT` without a connection, post **NATS Unreachable —
+Ingester Stopping** and shut the process down the ordered way. It does **not**
+restart itself, and no bar flows until an operator starts it, even if NATS is
+back a minute later. Use it where a dead process is noticed sooner than a
+Telegram message, and set a supervisor to leave it down. A reconnect does not
+clear the count, so a flapping link gives up too.
 
 ---
 
@@ -612,7 +626,9 @@ The FastAPI server, logging, NATS, Telegram, which markets to run, and venue
 | `NATS_USER` | blank | Login name; `NATS_TOKEN` is then its password — see [Logging in by name](#logging-in-by-name) |
 | `NATS_SUBJECT_PREFIX` | `INGEST` | First subject token, and the JetStream stream name |
 | `NATS_CONNECT_TIMEOUT`, `NATS_RECONNECT_TIME_WAIT` | `5.0`, `2.0` | Seconds to dial, seconds between reconnects |
-| `NATS_GIVE_UP_AFTER_ATTEMPTS`, `NATS_GIVE_UP_WINDOW_SECONDS` | `300`, `1800` | Failed attempts in that window after which the service stops itself and waits for an operator — `0` = never, see [Staying up](#staying-up) |
+| `NATS_RECONNECT_MAX_WAIT` | `30.0` | Longest wait between dials of a new client, and how long a connection must hold before an outage is over |
+| `NATS_OUTAGE_ALERT_SECONDS` | `300` | Seconds without a stable connection before Telegram is told, once — see [Staying up](#staying-up) |
+| `NATS_GIVE_UP_AFTER_ATTEMPTS`, `NATS_GIVE_UP_WINDOW_SECONDS` | `0`, `1800` | `0` = retry for ever. Above: failed attempts in that window after which the service stops itself and waits for an operator |
 | `NATS_JETSTREAM_ENABLED` | `false` | `false` = core NATS, fire-and-forget. `true` = persisted and de-duplicated |
 | `NATS_PUBLISH_TIMEOUT` | `5.0` | Seconds one JetStream publish ack may take |
 | `NATS_PUBLISH_RETRIES` | `2` | Extra attempts at a failed publish — safe: `event_id` de-duplicates |
@@ -752,7 +768,7 @@ algo-trading-ingester/
 │   ├── interfaces/      # Protocols: EventPublisher, Notifier, Ingestion,
 │   │                    # BarDTO, LogForwarder
 │   ├── schemas/         # Canonical wire contract: enums, Bar, BarClosedEvent
-│   ├── services/        # NATS connection/publisher, Telegram notifier
+│   ├── services/        # NATS connection/publisher and its recovery, Telegram notifier
 │   ├── app.py           # FastAPI application factory (lifespan)
 │   ├── runtime.py       # Ordered start/stop of notifier, NATS, gateways
 │   ├── providers.py     # Composition root + gateway registration

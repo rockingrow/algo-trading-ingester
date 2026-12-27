@@ -1,9 +1,9 @@
 """
 ingester/shutdown.py — Ask *this* process to stop, gracefully and for good.
 
-Used when the ingester decides it must not keep running: NATS stayed
-unreachable long enough that it is publishing nothing and only an operator can
-fix it (see ``NATS_GIVE_UP_AFTER_ATTEMPTS``).
+Used when the ingester decides it must not keep running. The one case is
+opt-in: NATS stayed unreachable past ``NATS_GIVE_UP_AFTER_ATTEMPTS``. By default
+that is 0 and the ingester retries for as long as it runs.
 
 It raises ``SIGINT`` in this process — the same signal Ctrl-C sends — rather
 than exiting on the spot, because that path runs the whole ordered shutdown:
