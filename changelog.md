@@ -12,6 +12,39 @@
   deploy this version first and set the variable when QTE switches: see
   "Logging in by name" in the README.
 
+### Fixed — a lost NATS connection that never came back
+
+- **A client that NATS closed for good is replaced.** nats-py reconnects after a
+  dropped socket, but closes its client on most `-ERR`s: a revoked login, too
+  many connections, a payload over the limit. Nothing dialled again after that,
+  and the ingester published nothing until it was restarted. It now dials a new
+  client, waiting `NATS_RECONNECT_TIME_WAIT` and then twice as long after each
+  attempt, up to the new `NATS_RECONNECT_MAX_WAIT` (30 s). Only a connection
+  that held that long resets the wait, so a login that is accepted and then
+  closed is not dialled in a tight loop.
+- **History requests are served again on the new client.** The responder saw its
+  old, dead subscriptions and only announced itself online.
+- **The JetStream stream is checked after every reconnect**, not only on a new
+  connection, so a NATS that comes back without its data gets its stream back.
+- **A dial that times out closes its socket.** Each one used to leave a
+  connection open.
+- **A refused login says so.** It was reported as a server that did not answer.
+
+### Changed — a long NATS outage no longer stops the ingester
+
+- **`NATS_GIVE_UP_AFTER_ATTEMPTS` is `0` by default** (was `300`): the ingester
+  keeps retrying, and bars flow again as soon as NATS is back. Stopping after
+  about ten minutes made an outage plain to see, but it also lasted until
+  somebody started the process, long after NATS had returned. The message below
+  makes it visible instead. **An existing `.env` that still sets `300` keeps the
+  old behaviour**: set it to `0` or delete the line.
+- **One Telegram message per outage.** *NATS Unavailable* is sent after
+  `NATS_OUTAGE_ALERT_SECONDS` (new, 300) without a stable connection, with the
+  last error, and *NATS Reconnected* once it is over. *NATS Disconnected* is
+  gone: a shorter drop is only logged. An error that repeats during an outage is
+  logged at `ERROR` once and then at `WARNING`, so it does not fill the error
+  chat.
+
 ### Security
 
 - **A refused setting no longer prints the NATS token.** A wrong

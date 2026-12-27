@@ -118,7 +118,7 @@ is in `README.md`, "Project structure". What the names do not tell you:
 | Which gateways run | `SOURCE_MARKET` → `config/<market>.toml`, read by `load_market` in `ingester/settings.py`; registered in `ingester/providers.py` |
 | Venue adapters | `ingester/gateways/forex/mt5/terminal.py`; `ingester/gateways/crypto/binance/{stream,history}.py` |
 | History: contract; responder; reading from a venue | `ingester/schemas/history_schema.py`; `ingester/services/history_service.py`; `fetch_history` in `ingester/core/ingestion.py` |
-| Giving up on an unreachable NATS | `ReconnectWatchdog` in `ingester/services/nats_service.py`, `ingester/shutdown.py` |
+| Bringing a lost NATS connection back; giving up on it (opt-in) | `ingester/services/nats_recovery.py`; `ReconnectWatchdog` in `ingester/services/nats_service.py`, `ingester/shutdown.py` |
 | Ordered start and stop | `ingester/runtime.py` |
 | Telegram templates | `ingester/helpers/messages.py` |
 | How `qte-ingest` consumes the data | `src/qte_ingestion/`, `src/qte_shared/` in quant-trading-engine |
@@ -167,10 +167,9 @@ and neither is a bug to look for here:
 - **Every MetaTrader5 call runs on the gateway's own thread.** Cross into the event loop only
   through `emit_bar` and `_set_status`, and back only through `_call_on_thread`.
 - **Notifications never block the pipeline**: everything goes through `QueuedNotifier`.
-- **A dependency being down is reported, not fatal, except NATS for too long.** After
-  `NATS_GIVE_UP_AFTER_ATTEMPTS` failures inside `NATS_GIVE_UP_WINDOW_SECONDS` the process
-  stops itself through `request_shutdown`, which drains the Telegram message explaining it,
-  and stays down until an operator starts it.
+- **A dependency being down is reported, not fatal.** NATS is redialled for ever unless the
+  opt-in `NATS_GIVE_UP_AFTER_ATTEMPTS` is set. A redial can bring a **new client**, on which
+  old subscriptions are dead: set them up again in an `on_reconnect` hook.
 
 ## Trading and destructive operations
 

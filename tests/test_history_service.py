@@ -401,6 +401,34 @@ async def test_a_reconnect_announces_again():
   assert reasons == ["started", "reconnected"]
 
 
+async def test_a_replaced_client_is_subscribed_on_again():
+  # The subscriptions died with the old client. Announcing without them would
+  # advertise a responder that hears no request.
+  nats = FakeNats()
+  settings = NatsSettings(_env_file=None, SUBJECT_PREFIX="INGESTER")
+  connection = FakeConnection(nats)
+  responder = HistoryResponder(connection, settings)
+  await responder.start([FakeIngestion()])
+
+  replacement = FakeNats()
+  connection.nc = replacement
+  await connection.reconnect()
+  await connection.reconnect()  # nats-py brings this one back by itself
+
+  assert [entry.split()[0] for entry in replacement.journal] == [
+    "subscribe",
+    "flush",
+    "publish",
+    "publish",
+  ]
+  assert SUBJECT in replacement.subscriptions
+  reasons = [
+    OnlineAnnouncement.model_validate_json(data).reason
+    for _, data in replacement.published
+  ]
+  assert reasons == ["reconnected", "reconnected"]
+
+
 async def test_a_late_first_connect_subscribes_after_a_failed_start():
   # NATS was down at start-up: there is no subscription to re-establish, so
   # the first connect that works has to do what start() could not. Without it

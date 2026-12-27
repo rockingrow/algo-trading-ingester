@@ -16,16 +16,19 @@ Two delivery modes, chosen by ``NATS_JETSTREAM_ENABLED``:
   ``event_id`` rides as ``Nats-Msg-Id``, so a re-publish of the same bar is
   dropped by the stream.
 
-A **first connect that fails is retried in the background**, because nats-py's
-reconnect loop belongs to a client that a failed connect never created: an
-ingester started before its NATS server has to be able to reach it later. A
-late connect runs the same reconnect hooks, so the history subscriptions and
-the ``online`` announcement land as they would after an outage.
+**Losing the connection never ends the ingester by default.** nats-py
+reconnects by itself after a dropped socket; a client it closed for good, or one
+that never connected, is replaced by
+:class:`~ingester.services.nats_recovery.ConnectionSupervisor`. Either way the
+stream is checked again and the reconnect hooks run, so the history
+subscriptions and the ``online`` announcement land as they would after a start.
+Operators get one message once the outage has lasted
+``NATS_OUTAGE_ALERT_SECONDS`` and one when it is over.
 
-Reconnecting is not unlimited. :class:`ReconnectWatchdog` counts the failed
-attempts in a rolling window and, past ``NATS_GIVE_UP_AFTER_ATTEMPTS``, stops
-the whole service: an ingester that cannot reach NATS publishes nothing, and a
-process that retries silently for hours is worse than one that is plainly down.
+:class:`ReconnectWatchdog` is the opt-in alternative: with
+``NATS_GIVE_UP_AFTER_ATTEMPTS`` set, that many failures inside a rolling window
+stop the whole service, for a host where a process that is plainly down is
+noticed sooner than one that keeps retrying.
 """
 
 from __future__ import annotations
@@ -38,7 +41,6 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import Any
 
-import nats as nats_lib
 from nats.aio.client import Client as NATSClient
 from nats.js import JetStreamContext
 from nats.js import api as js_api
@@ -48,14 +50,15 @@ from ingester.helpers import messages
 from ingester.interfaces.notifier_protocol import Notifier
 from ingester.logger import get_logger
 from ingester.schemas.market_event_schema import MarketEvent
+from ingester.services.nats_recovery import ConnectionSupervisor
 from ingester.settings import NatsSettings
 from ingester.shutdown import request_shutdown
 
 log = get_logger(__name__)
 
-#: Floor for the watchdog's tick, so a very small ``RECONNECT_TIME_WAIT``
-#: cannot turn the check into a busy loop.
-_MIN_WATCHDOG_INTERVAL = 0.5
+#: Floor for the watchdog's and the supervisor's tick, so a very small
+#: ``RECONNECT_TIME_WAIT`` cannot turn either into a busy loop.
+_MIN_CHECK_INTERVAL = 0.5
 
 
 class ReconnectWatchdog:
@@ -84,7 +87,7 @@ class ReconnectWatchdog:
 
   @property
   def enabled(self) -> bool:
-    """``NATS_GIVE_UP_AFTER_ATTEMPTS=0`` means retry for as long as we run."""
+    """``NATS_GIVE_UP_AFTER_ATTEMPTS=0``, the default: retry for as long as we run."""
     return self._max_attempts > 0
 
   @property
@@ -138,9 +141,22 @@ class NatsConnection:
       config.GIVE_UP_AFTER_ATTEMPTS, config.GIVE_UP_WINDOW_SECONDS, clock=clock
     )
     self._watchdog_task: asyncio.Task[None] | None = None
-    #: Dials NATS until it answers, when the first connect did not. ``None``
-    #: whenever no retry is pending.
-    self._connect_retry_task: asyncio.Task[None] | None = None
+    #: Replaces a client that cannot come back by itself, and reports outages.
+    self._supervisor = ConnectionSupervisor(
+      is_connected=lambda: self.is_connected,
+      is_closed=lambda: self._nc is None or self._nc.is_closed,
+      redial=self._redial,
+      on_outage=self._report_outage,
+      on_recovery=self._report_recovery,
+      first_wait=max(config.RECONNECT_TIME_WAIT, _MIN_CHECK_INTERVAL),
+      max_wait=config.RECONNECT_MAX_WAIT,
+      alert_after=config.OUTAGE_ALERT_SECONDS,
+      clock=clock,
+    )
+    #: The latest reason the connection failed, for the message about it.
+    self._last_error: Exception | None = None
+    #: Errors already logged at ERROR during the current outage.
+    self._outage_errors: set[str] = set()
 
   def on_reconnect(self, hook: Callable[[], Awaitable[None]]) -> None:
     """Run *hook* each time the connection comes back after a drop."""
@@ -170,24 +186,26 @@ class NatsConnection:
     """Dial NATS once, and keep trying in the background if that failed.
 
     The caller is told about a failed first connect — the service reports
-    itself degraded over it — but the process does not stay cut off: nats-py's
-    reconnect loop belongs to a *client that exists*, and a first connect that
-    raised leaves none, so without the retry below an ingester started before
-    its NATS server would never reach it, however long it ran.
+    itself degraded over it — but the process does not stay cut off: the
+    supervisor dials until NATS answers, so an ingester started before its NATS
+    server reaches it later.
     """
     # Started before the first attempt, so a server that is already down at
-    # boot is counted too: the bounded first connect below abandons nats-py's
-    # retry loop, and without the watchdog the process would sit there
-    # publishing nothing for as long as it ran.
+    # boot is counted too.
     self._start_watchdog()
     try:
       await self._dial()
-    except ConnectionError:
-      self._start_connect_retry()
+    except Exception:
+      # Whatever it was: the caller keeps the process up, so something has to
+      # keep dialling. The caller also tells operators, which leaves only the
+      # recovery to report.
+      self._supervisor.start(already_reported=True)
       raise
+    self._supervisor.start()
 
   async def _dial(self) -> None:
     """One bounded connect attempt, plus what a fresh connection needs."""
+    self._last_error = None
     options: dict[str, Any] = {
       "servers": [self._config.url],
       "name": f"ingester-{self._instance_id}",
@@ -197,20 +215,27 @@ class NatsConnection:
       "reconnect_time_wait": self._config.RECONNECT_TIME_WAIT,
       "disconnected_cb": self._on_disconnected,
       "reconnected_cb": self._on_reconnected,
+      "closed_cb": self._on_closed,
       "error_cb": self._on_error,
       **self._config.auth_options,
     }
 
     # nats-py applies max_reconnect_attempts to the first connect too, so -1
     # would hang forever against a dead server. Bound it: fail fast at boot.
+    client = NATSClient()
     try:
-      client = await asyncio.wait_for(
-        nats_lib.connect(**options), timeout=self._config.CONNECT_TIMEOUT
+      await asyncio.wait_for(
+        client.connect(**options), timeout=self._config.CONNECT_TIMEOUT
       )
     except TimeoutError as exc:
+      # nats-py retries inside connect(), so a refused login ends up here too:
+      # the error it reported is the difference between the two.
+      reason = (
+        "" if self._last_error is None else f" (last error: {self._last_error!r})"
+      )
       raise ConnectionError(
-        f"NATS at {self._config.url} did not answer within "
-        f"{self._config.CONNECT_TIMEOUT:.1f}s"
+        f"NATS at {self._config.url} did not accept the connection within "
+        f"{self._config.CONNECT_TIMEOUT:.1f}s{reason}"
       ) from exc
     except OSError as exc:
       # A name that does not resolve, a refused port: the same outage as a
@@ -218,6 +243,11 @@ class NatsConnection:
       raise ConnectionError(
         f"NATS at {self._config.url} is unreachable: {exc}"
       ) from exc
+    finally:
+      # A dial that was cut short leaves its socket open, and nothing else
+      # holds the client: with no limit on the retries, that adds up.
+      if not client.is_connected:
+        await self._discard(client)
     # A fresh client gets a fresh JetStream context: a cached one would still
     # point at whichever client came before it.
     self._nc, self._js = client, None
@@ -229,71 +259,47 @@ class NatsConnection:
       await self._ensure_stream()
     except Exception as exc:
       # Without its stream every JetStream publish fails, so this connection is
-      # no use. It is closed rather than kept: the caller retries with a new
-      # client, and one left open here would leak — a live socket and its own
-      # reconnect loop — on every attempt. Raised as the same ConnectionError a
-      # refused dial is, so the retry and the watchdog treat it as one.
-      await self._discard_client()
+      # no use. It is closed rather than kept: the supervisor retries with a
+      # new client, and one left open here would leak — a live socket and its
+      # own reconnect loop — on every attempt. Raised as the same
+      # ConnectionError a refused dial is, so both are treated as one.
+      self._nc = self._js = None
+      await self._discard(client)
       raise ConnectionError(
         f"NATS at {self._config.url}: JetStream stream "
         f"{self._config.stream_name} could not be set up: {type(exc).__name__}: {exc}"
       ) from exc
 
-  async def _discard_client(self) -> None:
-    """Close the current client without reporting it as an outage."""
-    client, self._nc, self._js = self._nc, None, None
-    if client is None:
-      return
-    # nats-py awaits the disconnected callback inside close(); this flag keeps
-    # a connection dropped on purpose out of the operators' chat.
+  async def _discard(self, client: NATSClient) -> None:
+    """Close *client* without reporting it as an outage."""
+    # nats-py awaits the disconnected and closed callbacks inside close(); this
+    # flag keeps them from reading as a connection that was lost.
     self._discarding = True
     try:
-      await client.close()
+      # Bounded: a dead peer must not hold up the next dial.
+      await asyncio.wait_for(client.close(), timeout=self._config.CONNECT_TIMEOUT)
     except Exception as exc:
       log.debug("Closing a discarded NATS client failed: %s", exc)
     finally:
       self._discarding = False
 
-  def _start_connect_retry(self) -> None:
-    if self._connect_retry_task is not None:
-      return
-    self._connect_retry_task = asyncio.get_running_loop().create_task(
-      self._retry_connect(), name="nats-connect-retry"
-    )
-    log.info(
-      "NATS first connect failed; retrying every %.1fs in the background",
-      max(self._config.RECONNECT_TIME_WAIT, _MIN_WATCHDOG_INTERVAL),
-    )
+  async def _redial(self) -> None:
+    """Replace a client that cannot come back; the supervisor calls this.
 
-  async def _retry_connect(self) -> None:
-    """Keep dialling until it works, then run the reconnect hooks.
-
-    The cadence is ``RECONNECT_TIME_WAIT``, the one nats-py itself would use,
-    so the watchdog's count of failed attempts means the same thing whichever
-    loop is retrying. A late connect is reported like a reconnect — from an
-    operator's and a subscriber's point of view it is one — and the hooks are
-    what puts the history subscriptions in place and the ``online``
-    announcement out.
+    The new client knows nothing of the old one's subscriptions, so the
+    reconnect hooks run here as they do after nats-py's own reconnect.
     """
-    interval = max(self._config.RECONNECT_TIME_WAIT, _MIN_WATCHDOG_INTERVAL)
-    while not self._closing:
-      await asyncio.sleep(interval)
-      if self._closing:
-        return
-      try:
-        await self._dial()
-      except ConnectionError as exc:
-        log.debug("NATS still unreachable: %s", exc)
-        continue
-      except Exception:
-        log.exception("Retrying the NATS connection failed unexpectedly")
-        continue
-      self._connect_retry_task = None
-      await self._notifier.send_message(
-        messages.nats_reconnected(url=self._config.url, instance_id=self._instance_id)
-      )
-      await self._run_reconnect_hooks()
-      return
+    try:
+      await self._dial()
+      if not self.is_connected:
+        raise ConnectionError(
+          f"NATS at {self._config.url} dropped the new connection at once "
+          f"(last error: {self._last_error!r})"
+        )
+    except ConnectionError as exc:
+      self._last_error = exc
+      raise
+    await self._run_reconnect_hooks()
 
   async def _run_reconnect_hooks(self) -> None:
     for hook in self._reconnect_hooks:
@@ -304,13 +310,12 @@ class NatsConnection:
         log.exception("A NATS reconnect hook failed")
 
   async def close(self) -> None:
-    # Set first: it stops the retry loop from dialling into a shutdown, and
-    # keeps the drain's own disconnect out of the operators' chat.
+    # Set first: it keeps the drain's own disconnect from reading as an outage.
     self._closing = True
     # Before the early return: both of these outlive a connect that failed,
     # and a shutdown must not leave them running.
     await self._stop_watchdog()
-    await self._stop_connect_retry()
+    await self._supervisor.stop()
     if self._nc is None:
       self._closing = False
       return
@@ -427,14 +432,6 @@ class NatsConnection:
     with suppress(asyncio.CancelledError):
       await task
 
-  async def _stop_connect_retry(self) -> None:
-    task, self._connect_retry_task = self._connect_retry_task, None
-    if task is None or task is asyncio.current_task():
-      return
-    task.cancel()
-    with suppress(asyncio.CancelledError):
-      await task
-
   async def _watch_connection(self) -> None:
     """Count one failed attempt per retry cadence while the link is down.
 
@@ -442,7 +439,7 @@ class NatsConnection:
     errors raised on a healthy connection, and it never fires at all when the
     first connect was abandoned — the two cases this has to cover.
     """
-    interval = max(self._config.RECONNECT_TIME_WAIT, _MIN_WATCHDOG_INTERVAL)
+    interval = max(self._config.RECONNECT_TIME_WAIT, _MIN_CHECK_INTERVAL)
     while True:
       await asyncio.sleep(interval)
       if await self._check_connection():
@@ -481,27 +478,90 @@ class NatsConnection:
 
   # ── Callbacks ─────────────────────────────────────────────────────
 
+  # None of these messages operators: most drops on a relayed link are over in
+  # seconds, so the supervisor decides which ones are an outage.
+
   async def _on_disconnected(self) -> None:
     if self._closing or self._discarding:
       return
+    if not self._supervisor.in_outage:
+      self._outage_errors.clear()
+    self._supervisor.link_lost()
     log.warning("NATS disconnected from %s", self._config.url)
-    await self._notifier.send_message(
-      messages.nats_disconnected(url=self._config.url, instance_id=self._instance_id)
-    )
 
   async def _on_reconnected(self) -> None:
+    """nats-py brought the same client back, subscriptions included."""
     log.info("NATS reconnected to %s", self._config.url)
-    await self._notifier.send_message(
-      messages.nats_reconnected(url=self._config.url, instance_id=self._instance_id)
-    )
+    if self._config.JETSTREAM_ENABLED:
+      # The server may have come back without its data. Not worth dropping the
+      # connection over: where another service creates the stream, publishes
+      # work again as soon as it has.
+      try:
+        await self._ensure_stream()
+      except Exception as exc:
+        log.error(
+          "JetStream stream %s could not be set up after a reconnect: %r",
+          self._config.stream_name,
+          exc,
+        )
     await self._run_reconnect_hooks()
 
+  async def _on_closed(self) -> None:
+    """nats-py gave the client up; it will never reconnect."""
+    if self._closing or self._discarding:
+      return
+    if self._nc is not None and self._nc.last_error is not None:
+      self._last_error = self._nc.last_error
+    self._log_error("NATS closed the connection for good, dialling a new one")
+    self._supervisor.link_lost()
+
   async def _on_error(self, exc: Exception) -> None:
+    self._last_error = exc
+    self._log_error("NATS error")
+
+  def _log_error(self, what: str) -> None:
+    """Log the last error: ERROR the first time in an outage, then WARNING.
+
+    ERROR records are mirrored to Telegram, and an outage repeats the same one
+    every few seconds for as long as it lasts.
+    """
     # nats-py hands some failures an exception whose str() is empty — a bare
     # TimeoutError from a reconnect attempt is the common one — and %s then
     # logs "NATS error:" with nothing after it, which tells an operator
     # working through an outage nothing at all. %r always carries the type.
-    log.error("NATS error: %r", exc)
+    level = logging.ERROR
+    if not self.is_connected:
+      key = f"{what}: {self._last_error!r}"
+      if key in self._outage_errors:
+        level = logging.WARNING
+      self._outage_errors.add(key)
+    log.log(level, "%s: %r", what, self._last_error)
+
+  # ── What operators are told ───────────────────────────────────────
+
+  async def _report_outage(self, seconds: float) -> None:
+    error = self._last_error
+    reason = "no answer" if error is None else str(error) or repr(error)
+    # Not at ERROR: that is mirrored to Telegram, and this is one alarm.
+    log.warning(
+      "No stable NATS connection to %s for %.0fs: %s", self._config.url, seconds, reason
+    )
+    await self._notifier.send_message(
+      messages.nats_unavailable(
+        url=self._config.url,
+        instance_id=self._instance_id,
+        seconds=seconds,
+        reason=reason,
+      )
+    )
+
+  async def _report_recovery(self, seconds: float) -> None:
+    log.info("NATS is back at %s after %.0fs", self._config.url, seconds)
+    await self._notifier.send_message(
+      messages.nats_reconnected(
+        url=self._config.url, instance_id=self._instance_id, seconds=seconds
+      )
+    )
 
 
 class NatsPublisher:

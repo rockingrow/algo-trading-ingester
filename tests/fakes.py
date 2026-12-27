@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from fnmatch import fnmatchcase
 from typing import Any
@@ -281,3 +282,157 @@ async def wait_for(predicate, timeout: float = 3.0, interval: float = 0.01) -> N
     if loop.time() > deadline:
       raise AssertionError("condition not met in time")
     await asyncio.sleep(interval)
+
+
+class FakeNatsServer:
+  """A NATS server in memory, for nats-py's real client to connect to.
+
+  :meth:`open_connection` stands in for ``asyncio.open_connection``, so the
+  client's own parser, reconnect loop and callbacks run and no socket is
+  opened. The switches below take effect on the next connection.
+  """
+
+  def __init__(self) -> None:
+    self.connections: list[FakeNatsConnection] = []
+    #: Refuse the dial itself, as a server that is not running does.
+    self.down = False
+    #: Accept the dial and never say a word.
+    self.silent = False
+    #: ``-ERR`` that answers the login, e.g. a password that was revoked.
+    self.refuse_login: str | None = None
+    #: ``-ERR`` sent right after a login that was accepted.
+    self.kick: str | None = None
+    #: Streams held, and whether a client may create one.
+    self.streams: set[str] = set()
+    self.may_create_stream = True
+
+  async def open_connection(self, host=None, port=None, **_: Any):
+    if self.down:
+      raise ConnectionRefusedError("connection refused")
+    connection = FakeNatsConnection(self)
+    self.connections.append(connection)
+    return connection.reader, connection
+
+  @property
+  def current(self) -> FakeNatsConnection:
+    return self.connections[-1]
+
+
+class FakeNatsConnection:
+  """One client's connection. Doubles as the ``StreamWriter`` it writes to."""
+
+  def __init__(self, server: FakeNatsServer) -> None:
+    self._server = server
+    self._unread = b""
+    self._logged_in = False
+    self.reader = asyncio.StreamReader()
+    #: Set once the *client* closed its end; what a leaked client never does.
+    self.closed_by_client = False
+    self.subscriptions: dict[str, str] = {}
+    self.published: list[tuple[str, bytes]] = []
+    if not server.silent:
+      self._send(
+        b'INFO {"server_id":"fake","version":"2.10.0","proto":1,'
+        b'"max_payload":1048576,"headers":true}\r\n'
+      )
+
+  # ── What the test makes the server do ─────────────────────────────
+
+  def error(self, text: str) -> None:
+    """Send ``-ERR`` and hang up, as nats-server does."""
+    self._send(f"-ERR '{text}'\r\n".encode())
+    self.drop()
+
+  def drop(self) -> None:
+    if not self.reader.at_eof():
+      self.reader.feed_eof()
+
+  def request(self, subject: str, data: bytes = b"{}") -> bool:
+    """Deliver a request; ``False`` when nobody is subscribed to *subject*."""
+    return self._deliver(subject, "_INBOX.test", data)
+
+  # ── The StreamWriter the client holds ─────────────────────────────
+
+  def write(self, data: bytes) -> None:
+    self._unread += data
+    if self._server.silent:
+      return
+    while b"\r\n" in self._unread:
+      line, rest = self._unread.split(b"\r\n", 1)
+      verb, *args = line.decode().split(" ")
+      if verb in ("PUB", "HPUB"):
+        size = int(args[-1])
+        if len(rest) < size + 2:
+          return
+        body, rest = rest[:size], rest[size + 2 :]
+        headers = int(args[-2]) if verb == "HPUB" else 0
+        reply = args[1] if len(args) == (4 if verb == "HPUB" else 3) else ""
+        self._unread = rest
+        self._on_publish(args[0], reply, body[headers:])
+        continue
+      self._unread = rest
+      if verb == "PING":
+        self._on_ping()
+      elif verb == "SUB":
+        self.subscriptions[args[-1]] = args[0]
+      elif verb == "UNSUB":
+        self.subscriptions.pop(args[0], None)
+
+  def writelines(self, lines: list[bytes]) -> None:
+    self.write(b"".join(lines))
+
+  async def drain(self) -> None:
+    return None
+
+  def close(self) -> None:
+    self.closed_by_client = True
+    self.drop()
+
+  async def wait_closed(self) -> None:
+    return None
+
+  # ── The protocol ──────────────────────────────────────────────────
+
+  def _send(self, data: bytes) -> None:
+    if not self.reader.at_eof() and not self.closed_by_client:
+      self.reader.feed_data(data)
+
+  def _on_ping(self) -> None:
+    first, self._logged_in = not self._logged_in, True
+    if first and self._server.refuse_login is not None:
+      self.error(self._server.refuse_login)
+      return
+    self._send(b"PONG\r\n")
+    if first and self._server.kick is not None:
+      asyncio.get_running_loop().call_later(0.005, self.error, self._server.kick)
+
+  def _deliver(self, subject: str, reply: str, data: bytes) -> bool:
+    for sid, pattern in self.subscriptions.items():
+      if fnmatchcase(subject, pattern.replace(">", "*")):
+        head = " ".join(filter(None, ("MSG", subject, sid, reply, str(len(data)))))
+        self._send(head.encode() + b"\r\n" + data + b"\r\n")
+        return True
+    return False
+
+  def _on_publish(self, subject: str, reply: str, data: bytes) -> None:
+    if not subject.startswith("$JS.API."):
+      self.published.append((subject, data))
+      return
+    *_, verb, name = subject.split(".")
+    if verb == "CREATE":
+      if not self._server.may_create_stream:
+        self._send(
+          f"-ERR 'Permissions Violation for Publish to {subject}'\r\n".encode()
+        )
+        return
+      self._server.streams.add(name)
+    if name in self._server.streams:
+      state = {"messages": 0, "bytes": 0, "first_seq": 0, "last_seq": 0}
+      answer = {
+        "config": {"name": name, "subjects": [f"{name}.>"]},
+        "state": {**state, "consumer_count": 0},
+        "created": "2026-01-01T00:00:00Z",
+      }
+    else:
+      answer = {"error": {"code": 404, "err_code": 10059, "description": "not found"}}
+    self._deliver(reply, "", json.dumps(answer).encode())

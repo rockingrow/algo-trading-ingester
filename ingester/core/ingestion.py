@@ -407,7 +407,7 @@ class BaseIngestion(ABC):
     side rather than traded twice.
 
     Bounded, because the queue feeding this is not: a NATS that stays
-    unreachable is the watchdog's business, not this loop's. Returns whether
+    unreachable is the connection's business, not this loop's. Returns whether
     the broker stored the event — ``False`` for one it already had.
 
     **What de-duplicates depends on the deployment.** With JetStream enabled
@@ -444,7 +444,7 @@ class BaseIngestion(ABC):
           # Interruptible on purpose. A wait already running when shutdown
           # begins would spend the drain budget on one bar's retry; ending it
           # there leaves the remaining attempts back to back and the queue
-          # moving. A NATS that is really gone is the watchdog's business.
+          # moving. A NATS that is really gone is the connection's business.
           with suppress(TimeoutError):
             await asyncio.wait_for(
               self._draining.wait(), timeout=self._publish_retry_delay
@@ -458,7 +458,7 @@ class BaseIngestion(ABC):
     one to Telegram. The first failure of a kind is what an operator needs;
     the ones that follow are the same outage seen again, already counted in
     ``failed`` on ``/status`` and already announced as *Ingester Degraded* —
-    and an unreachable NATS has its own watchdog to stop the service. The
+    and an outage that lasts is reported by the connection itself. The
     level drops back to ERROR as soon as the failure changes, or after a
     successful publish has cleared the run.
     """

@@ -81,14 +81,31 @@ def gateway_status(
   return text
 
 
-def nats_disconnected(*, url: str, instance_id: str) -> str:
-  return f"{em.NATS_DISCONNECTED} <b>NATS Disconnected</b> {_code(url)} ({_code(instance_id)})"
-
-
-def nats_reconnected(*, url: str, instance_id: str) -> str:
-  return (
-    f"{em.NATS_RECONNECTED} <b>NATS Reconnected</b> {_code(url)} ({_code(instance_id)})"
+def nats_unavailable(*, url: str, instance_id: str, seconds: float, reason: str) -> str:
+  """NATS has been away long enough to matter. Sent once per outage."""
+  return "\n".join(
+    [
+      f"{em.NATS_DISCONNECTED} <b>NATS Unavailable</b> {_code(url)}"
+      f" ({_code(instance_id)})",
+      f"No stable connection for {_duration(seconds)}, so bars are not getting through.",
+      _code(_clip(reason, 300)),
+      "Still retrying; the next message comes once it is back.",
+    ]
   )
+
+
+def nats_reconnected(*, url: str, instance_id: str, seconds: float) -> str:
+  return (
+    f"{em.NATS_RECONNECTED} <b>NATS Reconnected</b> {_code(url)}"
+    f" ({_code(instance_id)}) after {_duration(seconds)}"
+  )
+
+
+def _duration(seconds: float) -> str:
+  minutes = round(seconds / 60)
+  if minutes < 1:
+    return f"{seconds:.0f} s"
+  return f"{minutes} min" if minutes < 120 else f"{minutes / 60:.1f} h"
 
 
 def nats_gave_up(
