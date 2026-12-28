@@ -216,3 +216,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ====== Runtime logs ======
+logs/
+
+# ====== Market configuration ======
+# config/<market>.toml is the operator's own file (symbols, timeframes, the
+# gateways a market enables); only the *.example.toml templates are committed.
+config/*.toml
+!config/*.example.toml
