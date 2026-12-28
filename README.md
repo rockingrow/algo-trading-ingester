@@ -1,3 +1,5 @@
+![Trading ecosystem: Ingester, QTE, Broker and Worker, with Strategies, Forecast and TradingView](docs/assets/ecosystem-landscape.png)
+
 # Algo Trading Ingester
 
 A market-data gateway for the algo-trading ecosystem. It watches upstream venues
